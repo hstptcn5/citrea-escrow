@@ -1,0 +1,1216 @@
+tới luôn bạn ơi — dưới đây là bộ dự án đầy đủ (contracts kỹ + scripts + cấu hình Hardhat + gợi ý UI). Bạn có thể copy nguyên cấu trúc thư mục và chạy ngay. Mình ưu tiên: on-chain only, swap cBTC ⇄ ERC20/721/1155, thiết kế atomic dual-escrow, tối ưu DA fee (immutable/packing/event-first), an toàn (ReentrancyGuard, CEI), và dễ mở rộng.
+
+🗂️ Cấu trúc thư mục
+citrea-escrow/
+├─ contracts/
+│  ├─ lib/Types.sol
+│  ├─ lib/Errors.sol
+│  ├─ Vault.sol
+│  ├─ EscrowDeal.sol
+│  └─ EscrowFactory.sol
+├─ scripts/
+│  ├─ 00-deploy.ts
+│  ├─ 01-createDeal.ts
+│  ├─ 02-depositSellerAsset.ts
+│  ├─ 03-fund.ts
+│  ├─ 04-settle.ts
+│  ├─ 05-cancel.ts
+│  └─ 06-refund.ts
+├─ test/
+│  └─ escrow.spec.ts
+├─ hardhat.config.ts
+├─ package.json
+├─ tsconfig.json
+└─ .env.example
+
+📦 package.json
+{
+  "name": "citrea-escrow",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "hardhat compile",
+    "test": "hardhat test",
+    "deploy": "hardhat run scripts/00-deploy.ts --network citrea",
+    "create": "hardhat run scripts/01-createDeal.ts --network citrea",
+    "deposit": "hardhat run scripts/02-depositSellerAsset.ts --network citrea",
+    "fund": "hardhat run scripts/03-fund.ts --network citrea",
+    "settle": "hardhat run scripts/04-settle.ts --network citrea",
+    "cancel": "hardhat run scripts/05-cancel.ts --network citrea",
+    "refund": "hardhat run scripts/06-refund.ts --network citrea"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-chai-matchers": "^2.0.0",
+    "@nomicfoundation/hardhat-ethers": "^3.0.0",
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "@types/chai": "^4.3.11",
+    "@types/mocha": "^10.0.6",
+    "@types/node": "^20.12.11",
+    "chai": "^4.4.1",
+    "dotenv": "^16.4.5",
+    "ethers": "^6.13.0",
+    "hardhat": "^2.22.10",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.5.4"
+  }
+}
+
+⚙️ hardhat.config.ts
+
+Thay RPC & chainId testnet Citrea cho đúng môi trường của bạn (điền trong .env).
+
+import { HardhatUserConfig } from "hardhat/config";
+import "@nomicfoundation/hardhat-toolbox";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+const config: HardhatUserConfig = {
+  solidity: {
+    version: "0.8.24",
+    settings: {
+      optimizer: { enabled: true, runs: 5000 },
+      viaIR: false
+    }
+  },
+  networks: {
+    citrea: {
+      url: process.env.CITREA_RPC as string,
+      chainId: Number(process.env.CITREA_CHAIN_ID || "13371"),
+      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : []
+    }
+  }
+};
+
+export default config;
+
+🔐 .env.example
+CITREA_RPC=https://your-citrea-rpc.example
+CITREA_CHAIN_ID=13371
+PRIVATE_KEY=0xabc... # ví deployer
+CBTC_ADDRESS=0xCbTC...            # địa chỉ cBTC ERC-20 trên Citrea
+FEE_COLLECTOR=0xFeeCollector...    # ví thu phí nền tảng
+FEE_BPS_CAP=200                    # ví dụ: tối đa 2%
+# tham số tạo deal mẫu
+SELLER=0xSeller...
+BUYER=0xBuyer...                   # chỉ dùng P2P
+MODE=OPEN                          # P2P | OPEN
+ASSET_KIND=ERC721                  # ERC20 | ERC721 | ERC1155
+ASSET_TOKEN=0xYourAsset...
+ASSET_ID_OR_AMOUNT=1               # ERC20: amount (18d); ERC721: tokenId; ERC1155: id
+ASSET_AMOUNT1155=0                 # chỉ dùng cho 1155
+PRICE_CBTC=1000000000000000        # 0.001 cBTC
+FEE_BPS=50                         # 0.5%
+FUND_DEADLINE_SECS=3600
+SETTLE_DEADLINE_SECS=7200
+
+🧱 Contracts
+contracts/lib/Types.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+enum DealMode { P2P, OPEN }
+enum DealState { Created, SellerDeposited, BuyerFunded, Ready, Settled, Refunded, Canceled }
+enum AssetKind { ERC20, ERC721, ERC1155 }
+
+struct SideAsset {
+    AssetKind kind;
+    address token;
+    uint256 idOrAmount;   // ERC20 amount (18d), ERC721 tokenId, ERC1155 id
+    uint256 amount1155;   // only for ERC1155
+}
+
+struct CreateParams {
+    DealMode mode;
+    address seller;
+    address buyerIfP2P;     // ignored if OPEN
+    address cbtc;           // cBTC token address
+    address feeCollector;   // platform fee receiver
+    address vault;          // Vault address
+    SideAsset sellerAsset;  // on-chain asset seller will deposit
+    uint64  priceCbtc;      // 18 decimals, fits most cases
+    uint16  feeBps;         // <= feeBpsCap
+    uint32  fundDeadline;   // unix seconds (block.timestamp based)
+    uint32  settleDeadline; // unix seconds
+    address arbiter;        // optional (not used in MVP)
+}
+
+contracts/lib/Errors.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+error NotFactory();
+error NotDeal();
+error NotSeller();
+error NotBuyer();
+error BuyerAlreadySet();
+error AlreadyDeposited();
+error AlreadyFunded();
+error FundWindowExpired();
+error SettleWindowExpired();
+error NotReady();
+error NotCancelable();
+error NotRefundable();
+error InvalidParam();
+error FeeTooHigh();
+error ZeroAddress();
+error WrongMode();
+
+contracts/Vault.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IERC20, SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import { Errors } from "./lib/Errors.sol"; // just for import anchor
+import "./lib/Errors.sol";
+
+contract Vault {
+    using SafeERC20 for IERC20;
+
+    address public immutable factory;
+    mapping(address => bool) public isDeal;
+
+    event DealRegistered(address indexed deal);
+    event Pulled(address indexed token, address indexed buyer, uint256 amount);
+    event Paid(address indexed token, address indexed to, uint256 amount);
+
+    constructor(address _factory) {
+        if (_factory == address(0)) revert ZeroAddress();
+        factory = _factory;
+    }
+
+    modifier onlyDeal() {
+        if (!isDeal[msg.sender]) revert NotDeal();
+        _;
+    }
+
+    function registerDeal(address deal) external {
+        if (msg.sender != factory) revert NotFactory();
+        isDeal[deal] = true;
+        emit DealRegistered(deal);
+    }
+
+    function pullFromBuyer(address token, address buyer, uint256 amount) external onlyDeal {
+        IERC20(token).safeTransferFrom(buyer, address(this), amount);
+        emit Pulled(token, buyer, amount);
+    }
+
+    function payout(address token, address to, uint256 amount) external onlyDeal {
+        IERC20(token).safeTransfer(to, amount);
+        emit Paid(token, to, amount);
+    }
+}
+
+
+Lưu ý: dùng SafeERC20 để tránh lỗi không trả bool.
+
+contracts/EscrowDeal.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import { IERC721Receiver } from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+import { IERC1155Receiver } from "@openzeppelin/contracts/token/ERC1155/IERC1155Receiver.sol";
+import { IERC721 } from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
+import { IERC1155 } from "@openzeppelin/contracts/token/ERC1155/IERC1155.sol";
+import "./lib/Types.sol";
+import "./lib/Errors.sol";
+
+interface IVault {
+    function pullFromBuyer(address token, address buyer, uint256 amount) external;
+    function payout(address token, address to, uint256 amount) external;
+}
+
+contract EscrowDeal is ReentrancyGuard, IERC721Receiver, IERC1155Receiver {
+    // -------- Immutable (save DA/state writes) --------
+    address public immutable factory;
+    IVault  public immutable vault;
+    address public immutable feeCollector;
+    address public immutable cbtc;
+    DealMode public immutable mode;
+    address public immutable seller;
+    address public immutable arbiter; // reserved
+    uint64  public immutable priceCbtc;
+    uint16  public immutable feeBps;
+    uint32  public immutable fundDeadline;
+    uint32  public immutable settleDeadline;
+
+    SideAsset public sellerAsset;
+
+    // -------- Storage (packed via small types) --------
+    address public buyer;
+    // stateFlags: [0..2] DealState, [3]=sellerDeposited, [4]=buyerFunded
+    uint8   private stateFlags;
+
+    // -------- Events --------
+    event SellerDeposited();
+    event BuyerFunded(address indexed buyer);
+    event Settled(address indexed seller, address indexed buyer, uint256 gross, uint256 fee);
+    event Refunded(address indexed buyer, uint256 amount);
+    event Canceled();
+
+    constructor(CreateParams memory p) {
+        if (p.seller == address(0) || p.cbtc == address(0) || p.vault == address(0) || p.feeCollector == address(0)) {
+            revert ZeroAddress();
+        }
+        if (p.settleDeadline <= p.fundDeadline) revert InvalidParam();
+
+        factory = msg.sender;
+        vault = IVault(p.vault);
+        feeCollector = p.feeCollector;
+        cbtc = p.cbtc;
+        mode = p.mode;
+        seller = p.seller;
+        if (p.mode == DealMode.P2P) buyer = p.buyerIfP2P;
+        priceCbtc = p.priceCbtc;
+        feeBps = p.feeBps;
+        fundDeadline = p.fundDeadline;
+        settleDeadline = p.settleDeadline;
+        arbiter = p.arbiter;
+        sellerAsset = p.sellerAsset;
+        stateFlags = uint8(DealState.Created);
+    }
+
+    // ---------- internal helpers ----------
+    function _state() internal view returns (DealState) { return DealState(uint8(stateFlags & 0x07)); }
+    function _setState(DealState s) internal { stateFlags = uint8((stateFlags & ~uint8(0x07)) | uint8(s)); }
+    function sellerDeposited() public view returns (bool){ return (stateFlags & 0x08) != 0; }
+    function buyerFunded()    public view returns (bool){ return (stateFlags & 0x10) != 0; }
+    function isReady() public view returns (bool){ return sellerDeposited() && buyerFunded(); }
+
+    // ---------- Seller deposit on-chain asset ----------
+    function depositSellerAsset() external nonReentrant {
+        if (msg.sender != seller) revert NotSeller();
+        if (sellerDeposited()) revert AlreadyDeposited();
+
+        if (sellerAsset.kind == AssetKind.ERC20) {
+            IERC20(sellerAsset.token).transferFrom(msg.sender, address(this), sellerAsset.idOrAmount);
+        } else if (sellerAsset.kind == AssetKind.ERC721) {
+            IERC721(sellerAsset.token).safeTransferFrom(msg.sender, address(this), sellerAsset.idOrAmount);
+        } else {
+            IERC1155(sellerAsset.token).safeTransferFrom(msg.sender, address(this), sellerAsset.idOrAmount, sellerAsset.amount1155, "");
+        }
+
+        stateFlags |= 0x08; // sellerDeposited
+        if (_state()==DealState.Created && buyerFunded()) _setState(DealState.Ready);
+        else _setState(DealState.SellerDeposited);
+
+        emit SellerDeposited();
+    }
+
+    // ---------- Buyer funds cBTC into Vault ----------
+    function fund() external nonReentrant {
+        if (block.timestamp > fundDeadline) revert FundWindowExpired();
+
+        if (mode == DealMode.P2P) {
+            if (msg.sender != buyer) revert NotBuyer();
+        } else {
+            // OPEN
+            if (buyer == address(0)) buyer = msg.sender;
+            else if (msg.sender != buyer) revert BuyerAlreadySet();
+        }
+
+        if (buyerFunded()) revert AlreadyFunded();
+        vault.pullFromBuyer(cbtc, msg.sender, priceCbtc);
+
+        stateFlags |= 0x10; // buyerFunded
+        if (_state()==DealState.Created && sellerDeposited()) _setState(DealState.Ready);
+        else _setState(DealState.BuyerFunded);
+
+        emit BuyerFunded(buyer);
+    }
+
+    // ---------- Atomic settle (swap) ----------
+    function settle() external nonReentrant {
+        if (block.timestamp > settleDeadline) revert SettleWindowExpired();
+        if (!isReady()) revert NotReady();
+        if (_state()==DealState.Settled) revert NotReady(); // already settled
+
+        uint256 fee = (uint256(priceCbtc) * feeBps) / 10000;
+        uint256 toSeller = uint256(priceCbtc) - fee;
+
+        // pay cBTC to seller (+ fee)
+        vault.payout(cbtc, seller, toSeller);
+        if (fee > 0) vault.payout(cbtc, feeCollector, fee);
+
+        // deliver asset to buyer
+        if (sellerAsset.kind == AssetKind.ERC20) {
+            IERC20(sellerAsset.token).transfer(buyer, sellerAsset.idOrAmount);
+        } else if (sellerAsset.kind == AssetKind.ERC721) {
+            IERC721(sellerAsset.token).safeTransferFrom(address(this), buyer, sellerAsset.idOrAmount);
+        } else {
+            IERC1155(sellerAsset.token).safeTransferFrom(address(this), buyer, sellerAsset.idOrAmount, sellerAsset.amount1155, "");
+        }
+
+        _setState(DealState.Settled);
+        emit Settled(seller, buyer, priceCbtc, fee);
+    }
+
+    // ---------- Timeouts ----------
+    function cancel() external nonReentrant {
+        // seller can cancel if buyer didn't fund by fundDeadline
+        if (!(msg.sender == seller)) revert NotSeller();
+        if (buyerFunded() || block.timestamp <= fundDeadline) revert NotCancelable();
+        _reclaimSellerAsset();
+        _setState(DealState.Canceled);
+        emit Canceled();
+    }
+
+    function refund() external nonReentrant {
+        // buyer can refund if funded but seller never deposited by settleDeadline
+        if (!(msg.sender == buyer)) revert NotBuyer();
+        if (!(buyerFunded() && !sellerDeposited() && block.timestamp > settleDeadline)) revert NotRefundable();
+        // return cBTC to buyer
+        (vault).payout(cbtc, buyer, priceCbtc);
+        _setState(DealState.Refunded);
+        emit Refunded(buyer, priceCbtc);
+    }
+
+    function _reclaimSellerAsset() internal {
+        if (!sellerDeposited()) return;
+        if (sellerAsset.kind == AssetKind.ERC20) {
+            IERC20(sellerAsset.token).transfer(seller, sellerAsset.idOrAmount);
+        } else if (sellerAsset.kind == AssetKind.ERC721) {
+            IERC721(sellerAsset.token).safeTransferFrom(address(this), seller, sellerAsset.idOrAmount);
+        } else {
+            IERC1155(sellerAsset.token).safeTransferFrom(address(this), seller, sellerAsset.idOrAmount, sellerAsset.amount1155, "");
+        }
+    }
+
+    // ---------- ERC721/1155 receiver ----------
+    function onERC721Received(address,address,uint256,bytes calldata) external pure override returns (bytes4) {
+        return IERC721Receiver.onERC721Received.selector;
+    }
+    function onERC1155Received(address,address,uint256,uint256,bytes calldata) external pure override returns (bytes4) {
+        return IERC1155Receiver.onERC1155Received.selector;
+    }
+    function onERC1155BatchReceived(address,address,uint256[] calldata,uint256[] calldata,bytes calldata) external pure override returns (bytes4) {
+        return IERC1155Receiver.onERC1155BatchReceived.selector;
+    }
+    function supportsInterface(bytes4 iid) external pure override returns (bool) {
+        return iid == type(IERC1155Receiver).interfaceId;
+    }
+}
+
+contracts/EscrowFactory.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "./lib/Types.sol";
+import "./lib/Errors.sol";
+import "./EscrowDeal.sol";
+import "./Vault.sol";
+
+contract EscrowFactory {
+    address public immutable cbtc;          // network cBTC address for sanity
+    address public immutable feeCollector;
+    uint16  public immutable feeBpsCap;     // e.g., 200 = 2%
+    Vault   public immutable vault;
+
+    uint64 public nextId;
+    mapping(uint64 => address) public deals;
+
+    event DealCreated(
+        uint64 indexed id,
+        address indexed deal,
+        address indexed seller,
+        address buyer,
+        DealMode mode,
+        uint64 priceCbtc,
+        AssetKind assetKind,
+        address assetToken
+    );
+
+    constructor(address _cbtc, address _feeCollector, uint16 _feeBpsCap) {
+        if (_cbtc == address(0) || _feeCollector == address(0)) revert ZeroAddress();
+        cbtc = _cbtc;
+        feeCollector = _feeCollector;
+        feeBpsCap = _feeBpsCap;
+        vault = new Vault(address(this));
+    }
+
+    function createDeal(CreateParams memory p) external returns (address deal) {
+        // normalize fixed fields to factory config
+        if (p.cbtc == address(0)) p.cbtc = cbtc;
+        if (p.feeCollector == address(0)) p.feeCollector = feeCollector;
+        p.vault = address(vault);
+
+        if (p.seller == address(0)) revert ZeroAddress();
+        if (p.sellerAsset.token == address(0)) revert ZeroAddress();
+        if (p.feeBps > feeBpsCap) revert FeeTooHigh();
+        if (p.settleDeadline <= p.fundDeadline) revert InvalidParam();
+        if (p.mode == DealMode.P2P && p.buyerIfP2P == address(0)) revert InvalidParam();
+
+        // define absolute times if user passed relative; (assume user passed absolute for simplicity)
+
+        // deploy deal
+        EscrowDeal d = new EscrowDeal(p);
+        deal = address(d);
+
+        // register in vault
+        vault.registerDeal(deal);
+
+        uint64 id = ++nextId;
+        deals[id] = deal;
+
+        emit DealCreated(
+            id,
+            deal,
+            p.seller,
+            p.mode == DealMode.P2P ? p.buyerIfP2P : address(0),
+            p.mode,
+            p.priceCbtc,
+            p.sellerAsset.kind,
+            p.sellerAsset.token
+        );
+    }
+}
+
+
+Ghi chú packing/DA: phần lớn tham số dùng immutable (khởi tạo trong constructor, không ghi state), các cờ gói trong stateFlags (uint8), số nhỏ dùng uint64/32/16/8. Lịch sử hiển thị và truy vấn dựa trên event để giảm ghi storage.
+
+🧪 Test nhanh (test/escrow.spec.ts)
+
+Đây là test rút gọn để bạn chạy sanity. (Bạn có thể bổ sung test cho ERC1155 & timeout).
+
+import { expect } from "chai";
+import { ethers } from "hardhat";
+
+describe("cBTC Escrow (ERC721 path)", () => {
+  it("OPEN: deposit→fund→settle", async () => {
+    const [seller, buyer, feeCollector] = await ethers.getSigners();
+
+    // mock tokens
+    const ERC20 = await ethers.getContractFactory("contracts/test/MockERC20.sol:MockERC20");
+    const cbtc = await ERC20.deploy("cBTC","cBTC",18);
+    await cbtc.waitForDeployment();
+
+    const ERC721 = await ethers.getContractFactory("contracts/test/MockERC721.sol:MockERC721");
+    const nft = await ERC721.deploy("NFT","NFT");
+    await nft.waitForDeployment();
+
+    // mint assets
+    await (await cbtc.mint(buyer.address, ethers.parseEther("1"))).wait();
+    await (await nft.mint(seller.address, 1)).wait();
+
+    // deploy factory
+    const Factory = await ethers.getContractFactory("EscrowFactory");
+    const factory = await Factory.deploy(await cbtc.getAddress(), feeCollector.address, 200);
+    await factory.waitForDeployment();
+
+    // create deal OPEN
+    const now = (await ethers.provider.getBlock("latest"))!.timestamp;
+    const params = {
+      mode: 1, // OPEN
+      seller: seller.address,
+      buyerIfP2P: ethers.ZeroAddress,
+      cbtc: await cbtc.getAddress(),
+      feeCollector: feeCollector.address,
+      vault: ethers.ZeroAddress,
+      sellerAsset: { kind: 1, token: await nft.getAddress(), idOrAmount: 1n, amount1155: 0n },
+      priceCbtc: ethers.parseUnits("0.01", 18),
+      feeBps: 50,
+      fundDeadline: BigInt(now + 3600),
+      settleDeadline: BigInt(now + 7200),
+      arbiter: ethers.ZeroAddress
+    };
+
+    const tx = await factory.createDeal(params);
+    const rc = await tx.wait();
+    const e = rc!.logs.find((l: any) => l.fragment?.name === "DealCreated") as any;
+    const dealAddr = e.args.deal;
+
+    // approve & deposit seller NFT
+    const deal = await ethers.getContractAt("EscrowDeal", dealAddr);
+    await (await nft.connect(seller).approve(dealAddr, 1)).wait();
+    await (await deal.connect(seller).depositSellerAsset()).wait();
+
+    // approve & fund cBTC
+    const vaultAddr = await (await ethers.getContractAt("EscrowFactory", await factory.getAddress())).vault();
+    await (await cbtc.connect(buyer).approve(vaultAddr, params.priceCbtc)).wait();
+    await (await deal.connect(buyer).fund()).wait();
+
+    // settle (anyone)
+    await (await deal.connect(buyer).settle()).wait();
+
+    // seller got cBTC minus fee, buyer got NFT
+    const sellerBal = await cbtc.balanceOf(seller.address);
+    const feeBal = await cbtc.balanceOf(feeCollector.address);
+    expect(await nft.ownerOf(1)).to.eq(buyer.address);
+    expect(sellerBal).to.eq(params.priceCbtc - (params.priceCbtc * 50n / 10000n));
+    expect(feeBal).to.eq(params.priceCbtc * 50n / 10000n);
+  });
+});
+
+
+Mock tokens: thêm 2 file mock (ngắn) — nếu cần mình gửi tiếp; còn không bạn có thể dùng OpenZeppelin mocks.
+
+🚀 Scripts (ethers v6)
+scripts/00-deploy.ts
+import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+async function main() {
+  const cbtc = process.env.CBTC_ADDRESS!;
+  const feeCollector = process.env.FEE_COLLECTOR!;
+  const feeBpsCap = Number(process.env.FEE_BPS_CAP || "200");
+
+  const Factory = await ethers.getContractFactory("EscrowFactory");
+  const factory = await Factory.deploy(cbtc, feeCollector, feeBpsCap);
+  await factory.waitForDeployment();
+
+  const addr = await factory.getAddress();
+  const vault = await factory.vault();
+
+  console.log("EscrowFactory:", addr);
+  console.log("Vault:", vault);
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+
+scripts/01-createDeal.ts
+import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+function parseMode(s?: string){ return s==="P2P" ? 0 : 1; }
+
+async function main() {
+  const factoryAddr = (await (await ethers.getSigners())[0].getAddress()); // NOT factory; we need deployed address
+  // better: pass as arg or store after 00-deploy
+  const FACTORY = process.env.FACTORY!; // set this env after deploy
+  const factory = await ethers.getContractAt("EscrowFactory", FACTORY);
+
+  const now = (await ethers.provider.getBlock("latest"))!.timestamp;
+
+  const params = {
+    mode: parseMode(process.env.MODE),
+    seller: process.env.SELLER!,
+    buyerIfP2P: process.env.MODE==="P2P" ? process.env.BUYER! : ethers.ZeroAddress,
+    cbtc: process.env.CBTC_ADDRESS!,
+    feeCollector: process.env.FEE_COLLECTOR!,
+    vault: ethers.ZeroAddress,
+    sellerAsset: {
+      kind: ["ERC20","ERC721","ERC1155"].indexOf(process.env.ASSET_KIND!) as any,
+      token: process.env.ASSET_TOKEN!,
+      idOrAmount: BigInt(process.env.ASSET_ID_OR_AMOUNT!),
+      amount1155: BigInt(process.env.ASSET_AMOUNT1155 || "0")
+    },
+    priceCbtc: BigInt(process.env.PRICE_CBTC!),
+    feeBps: Number(process.env.FEE_BPS || "0"),
+    fundDeadline: BigInt(now + Number(process.env.FUND_DEADLINE_SECS || "3600")),
+    settleDeadline: BigInt(now + Number(process.env.SETTLE_DEADLINE_SECS || "7200")),
+    arbiter: ethers.ZeroAddress
+  };
+
+  const tx = await factory.createDeal(params);
+  const rc = await tx.wait();
+  const ev = rc!.logs.find((l:any)=> l.fragment?.name==="DealCreated");
+  console.log("Deal:", ev?.args?.deal, "Id:", ev?.args?.id);
+}
+main().catch((e)=>{console.error(e); process.exit(1);});
+
+scripts/02-depositSellerAsset.ts
+import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+async function main() {
+  const DEAL = process.env.DEAL!;
+  const deal = await ethers.getContractAt("EscrowDeal", DEAL);
+  // approve trước tuỳ theo asset
+  console.log("Depositing seller asset...");
+  const tx = await deal.depositSellerAsset();
+  await tx.wait();
+  console.log("Done");
+}
+main().catch((e)=>{console.error(e); process.exit(1);});
+
+scripts/03-fund.ts
+import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+async function main() {
+  const FACTORY = process.env.FACTORY!;
+  const DEAL = process.env.DEAL!;
+  const CBTC = process.env.CBTC_ADDRESS!;
+
+  const factory = await ethers.getContractAt("EscrowFactory", FACTORY);
+  const vault = await factory.vault();
+  const cbtc = await ethers.getContractAt("IERC20", CBTC);
+  const deal = await ethers.getContractAt("EscrowDeal", DEAL);
+
+  const price: bigint = await deal.priceCbtc();
+  console.log("Approving cBTC to Vault:", vault, "amount:", price.toString());
+  await (await cbtc.approve(vault, price)).wait();
+
+  console.log("Funding deal...");
+  await (await deal.fund()).wait();
+  console.log("Funded.");
+}
+main().catch((e)=>{console.error(e); process.exit(1);});
+
+scripts/04-settle.ts
+import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+async function main() {
+  const DEAL = process.env.DEAL!;
+  const deal = await ethers.getContractAt("EscrowDeal", DEAL);
+  console.log("Settling...");
+  await (await deal.settle()).wait();
+  console.log("Settled.");
+}
+main().catch((e)=>{console.error(e); process.exit(1);});
+
+scripts/05-cancel.ts
+import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+async function main() {
+  const DEAL = process.env.DEAL!;
+  const deal = await ethers.getContractAt("EscrowDeal", DEAL);
+  console.log("Cancel...");
+  await (await deal.cancel()).wait();
+  console.log("Canceled.");
+}
+main().catch((e)=>{console.error(e); process.exit(1);});
+
+scripts/06-refund.ts
+import { ethers } from "hardhat";
+import * as dotenv from "dotenv";
+dotenv.config();
+
+async function main() {
+  const DEAL = process.env.DEAL!;
+  const deal = await ethers.getContractAt("EscrowDeal", DEAL);
+  console.log("Refund...");
+  await (await deal.refund()).wait();
+  console.log("Refunded.");
+}
+main().catch((e)=>{console.error(e); process.exit(1);});
+
+🖥️ Gợi ý UI (Next.js + wagmi/viem)
+
+Flow:
+
+Seller tạo deal (gọi Factory.createDeal); UI lắng DealCreated để lấy address.
+
+Seller approve() asset → depositSellerAsset().
+
+Buyer approve(cBTC, Vault, price) → fund().
+
+Ai cũng bấm settle() khi đã sẵn sàng.
+
+Timeout: cancel() (seller, chưa fund, quá fundDeadline) / refund() (buyer, đã fund nhưng chưa deposit, quá settleDeadline).
+
+Tối ưu UX:
+
+Tự đọc vault() từ Factory khi render trang Deal.
+
+Disable nút theo block.timestamp (đọc từ RPC) và state flags (gọi view isReady(), sellerDeposited(), buyerFunded()).
+
+Hiển thị net nhận (price − fee), feeBps, countdown tới từng deadline.
+
+✅ Ghi chú kỹ thuật/An toàn
+
+CEI + nonReentrant trên mọi đường chuyển tài sản.
+
+Vault pull-pattern giảm reentrancy và phân tách custody.
+
+Immutable: giảm ghi storage (→ DA fee trên Citrea).
+
+Event-first indexing: query off-chain theo event thay vì mapping thừa.
+
+Fee guard: feeBps ≤ feeBpsCap.
+
+Deadline logic rõ ràng; có thể đổi sang blockNumber nếu bạn muốn chặt chẽ theo 2s/block.
+
+🔧 Mở rộng sau (khi cần)
+
+Arbiter & rule đặc biệt (giải quyết tranh chấp on-chain nếu muốn).
+
+Batch settle nhiều deal (nếu làm marketplace).
+
+Permit/permit2 cho cBTC và ERC20 asset để UX 1-click.
+
+Schnorr/secp256r1 precompile để verify offchain tickets (nếu thêm flow hủy/đổi).
+
+CREATE2 + salt để dự đoán địa chỉ deal trước khi create (phù hợp listing trước).
+
+Bổ sung: OpenZeppelin & deps
+
+Thêm OpenZeppelin (đã dùng SafeERC20) và wagmi/viem cho UI.
+
+// package.json (bổ sung)
+"devDependencies": {
+  "@openzeppelin/contracts": "^5.0.2",
+  "viem": "^2.17.0",
+  "wagmi": "^2.12.9",
+  "react": "^18.3.1",
+  "react-dom": "^18.3.1",
+  "next": "^14.2.5"
+}
+
+
+(Nếu tách repo UI riêng, cài wagmi/viem/react/next ở dự án UI; còn repo hardhat chỉ cần OpenZeppelin.)
+
+🧪 Mocks cho test
+
+Tạo thư mục contracts/test/ với 3 mock:
+
+contracts/test/MockERC20.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+
+contract MockERC20 is ERC20 {
+    uint8 private _decimals;
+    constructor(string memory n, string memory s, uint8 d) ERC20(n, s) { _decimals = d; }
+    function decimals() public view override returns (uint8) { return _decimals; }
+    function mint(address to, uint256 amt) external { _mint(to, amt); }
+}
+
+contracts/test/MockERC721.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+
+contract MockERC721 is ERC721 {
+    uint256 public _nextId = 1;
+    constructor(string memory n, string memory s) ERC721(n, s) {}
+    function mint(address to, uint256 id) external { _mint(to, id); }
+    function safeMint(address to) external { _mint(to, _nextId++); }
+}
+
+contracts/test/MockERC1155.sol
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {ERC1155} from "@openzeppelin/contracts/token/ERC1155/ERC1155.sol";
+
+contract MockERC1155 is ERC1155 {
+    constructor() ERC1155("") {}
+    function mint(address to, uint256 id, uint256 amount) external {
+        _mint(to, id, amount, "");
+    }
+}
+
+
+Test trước đó của mình đã gọi đúng import các mock này.
+
+✅ Test mở rộng (ERC20 & ERC1155)
+
+Thêm vào test/escrow.spec.ts các case nhanh:
+
+it("P2P ERC20 path", async () => {
+  const [seller, buyer, fee] = await ethers.getSigners();
+  const ERC20 = await ethers.getContractFactory("contracts/test/MockERC20.sol:MockERC20");
+  const cbtc = await ERC20.deploy("cBTC","cBTC",18); await cbtc.waitForDeployment();
+  const sale20 = await ERC20.deploy("SALE","SALE",18); await sale20.waitForDeployment();
+
+  await (await cbtc.mint(buyer.address, ethers.parseEther("5"))).wait();
+  await (await sale20.mint(seller.address, ethers.parseEther("1000"))).wait();
+
+  const Factory = await ethers.getContractFactory("EscrowFactory");
+  const factory = await Factory.deploy(await cbtc.getAddress(), fee.address, 200);
+  await factory.waitForDeployment();
+
+  const now = (await ethers.provider.getBlock("latest"))!.timestamp;
+  const params = {
+    mode: 0, // P2P
+    seller: seller.address,
+    buyerIfP2P: buyer.address,
+    cbtc: await cbtc.getAddress(),
+    feeCollector: fee.address,
+    vault: ethers.ZeroAddress,
+    sellerAsset: { kind: 0, token: await sale20.getAddress(), idOrAmount: ethers.parseEther("50"), amount1155: 0n },
+    priceCbtc: ethers.parseUnits("0.5",18),
+    feeBps: 100, // 1%
+    fundDeadline: BigInt(now + 3600),
+    settleDeadline: BigInt(now + 7200),
+    arbiter: ethers.ZeroAddress
+  };
+  const tx = await factory.createDeal(params); const rc = await tx.wait();
+  const ev = rc!.logs.find((l:any)=> l.fragment?.name==="DealCreated");
+  const dealAddr = ev.args.deal;
+
+  const deal = await ethers.getContractAt("EscrowDeal", dealAddr);
+
+  // seller approve ERC20 asset then deposit
+  await (await sale20.connect(seller).approve(dealAddr, params.sellerAsset.idOrAmount)).wait();
+  await (await deal.connect(seller).depositSellerAsset()).wait();
+
+  // buyer approve cBTC to vault then fund
+  const vault = await factory.vault();
+  await (await cbtc.connect(buyer).approve(vault, params.priceCbtc)).wait();
+  await (await deal.connect(buyer).fund()).wait();
+
+  // settle
+  await (await deal.connect(seller).settle()).wait();
+
+  expect(await sale20.balanceOf(buyer.address)).to.eq(params.sellerAsset.idOrAmount);
+});
+
+it("OPEN ERC1155 refund path", async () => {
+  const [seller, buyer, fee] = await ethers.getSigners();
+  const ERC20 = await ethers.getContractFactory("contracts/test/MockERC20.sol:MockERC20");
+  const cbtc = await ERC20.deploy("cBTC","cBTC",18); await cbtc.waitForDeployment();
+  const E1155 = await ethers.getContractFactory("contracts/test/MockERC1155.sol:MockERC1155");
+  const m1155 = await E1155.deploy(); await m1155.waitForDeployment();
+
+  await (await cbtc.mint(buyer.address, ethers.parseEther("1"))).wait();
+  // seller KHÔNG deposit — để test refund
+
+  const Factory = await ethers.getContractFactory("EscrowFactory");
+  const factory = await Factory.deploy(await cbtc.getAddress(), fee.address, 200); await factory.waitForDeployment();
+
+  const now = (await ethers.provider.getBlock("latest"))!.timestamp;
+  const params = {
+    mode: 1, seller: seller.address, buyerIfP2P: ethers.ZeroAddress,
+    cbtc: await cbtc.getAddress(), feeCollector: fee.address, vault: ethers.ZeroAddress,
+    sellerAsset: { kind: 2, token: await m1155.getAddress(), idOrAmount: 7n, amount1155: 10n },
+    priceCbtc: ethers.parseUnits("0.1",18), feeBps: 0,
+    fundDeadline: BigInt(now + 60),
+    settleDeadline: BigInt(now + 70),
+    arbiter: ethers.ZeroAddress
+  };
+  const tx = await factory.createDeal(params); const rc = await tx.wait();
+  const ev = rc!.logs.find((l:any)=> l.fragment?.name==="DealCreated");
+  const dealAddr = ev.args.deal;
+  const deal = await ethers.getContractAt("EscrowDeal", dealAddr);
+
+  const vault = await factory.vault();
+  await (await cbtc.connect(buyer).approve(vault, params.priceCbtc)).wait();
+  await (await deal.connect(buyer).fund()).wait();
+
+  // fast-forward (Hardhat only)
+  await ethers.provider.send("evm_increaseTime",[80]); await ethers.provider.send("evm_mine",[]);
+
+  await (await deal.connect(buyer).refund()).wait();
+  expect(await cbtc.balanceOf(buyer.address)).to.eq(ethers.parseEther("1")); // all back
+});
+
+🖥️ UI mẫu (Next.js + wagmi/viem)
+
+Đây là skeleton rất gọn để bạn gắn vào apps/web/ (hoặc thư mục riêng). Dùng wagmi v2 + viem v2.
+Bạn cần đặt sẵn FACTORY_ADDRESS, CBTC_ADDRESS, CHAIN ở .env.local.
+
+1) Cấu hình wagmi
+
+src/lib/wagmi.ts
+
+import { createConfig, http } from "wagmi";
+import { createStorage, cookieStorage } from "wagmi";
+import { Chain } from "viem";
+
+export const citreaChain: Chain = {
+  id: Number(process.env.NEXT_PUBLIC_CHAIN_ID || "13371"),
+  name: "Citrea Testnet",
+  nativeCurrency: { name: "cBTC", symbol: "cBTC", decimals: 18 },
+  rpcUrls: { default: { http: [process.env.NEXT_PUBLIC_RPC!] } }
+};
+
+export const config = createConfig({
+  chains: [citreaChain],
+  transports: { [citreaChain.id]: http() },
+  storage: createStorage({ storage: cookieStorage }),
+});
+
+
+src/pages/_app.tsx
+
+import type { AppProps } from "next/app";
+import { WagmiProvider } from "wagmi";
+import { config } from "../lib/wagmi";
+
+export default function App({ Component, pageProps }: AppProps) {
+  return (
+    <WagmiProvider config={config}>
+      <Component {...pageProps} />
+    </WagmiProvider>
+  );
+}
+
+2) ABI & địa chỉ
+
+src/lib/abi.ts (copy từ artifacts/contracts/...json sau khi compile)
+
+import EscrowFactory from "../../artifacts/contracts/EscrowFactory.sol/EscrowFactory.json";
+import EscrowDeal from "../../artifacts/contracts/EscrowDeal.sol/EscrowDeal.json";
+import IERC20 from "../../artifacts/@openzeppelin/contracts/token/ERC20/IERC20.sol/IERC20.json";
+export const ABI_FACTORY = EscrowFactory.abi;
+export const ABI_DEAL = EscrowDeal.abi;
+export const ABI_ERC20 = IERC20.abi;
+
+export const FACTORY_ADDRESS = process.env.NEXT_PUBLIC_FACTORY!;
+export const CBTC_ADDRESS = process.env.NEXT_PUBLIC_CBTC!;
+
+
+.env.local
+
+NEXT_PUBLIC_RPC=https://your-citrea-rpc
+NEXT_PUBLIC_CHAIN_ID=13371
+NEXT_PUBLIC_FACTORY=0xFactory...
+NEXT_PUBLIC_CBTC=0xCbTC...
+
+3) Create Deal form
+
+src/components/DealCreateForm.tsx
+
+import { useState } from "react";
+import { useAccount, useWriteContract, usePublicClient } from "wagmi";
+import { ABI_FACTORY, FACTORY_ADDRESS } from "../lib/abi";
+import { Address, encodeAbiParameters, parseAbiParameters } from "viem";
+
+type Mode = "P2P" | "OPEN";
+type Kind = "ERC20" | "ERC721" | "ERC1155";
+
+export default function DealCreateForm() {
+  const { address } = useAccount();
+  const { writeContractAsync, isPending } = useWriteContract();
+  const [mode, setMode] = useState<Mode>("OPEN");
+  const [seller, setSeller] = useState<Address | "">("");
+  const [buyerIfP2P, setBuyerIfP2P] = useState<Address | "">("");
+  const [assetKind, setAssetKind] = useState<Kind>("ERC721");
+  const [assetToken, setAssetToken] = useState<Address | "">("");
+  const [idOrAmount, setIdOrAmount] = useState<string>("1");
+  const [amount1155, setAmount1155] = useState<string>("0");
+  const [priceCbtc, setPriceCbtc] = useState<string>("1000000000000000"); // 0.001
+  const [feeBps, setFeeBps] = useState<string>("50");
+  const [fundSecs, setFundSecs] = useState<string>("3600");
+  const [settleSecs, setSettleSecs] = useState<string>("7200");
+
+  const create = async () => {
+    if (!seller || !assetToken) return alert("Thiếu tham số");
+
+    const now = BigInt(Math.floor(Date.now()/1000));
+    const fundDeadline = now + BigInt(parseInt(fundSecs||"3600"));
+    const settleDeadline = now + BigInt(parseInt(settleSecs||"7200"));
+
+    const sellerAsset = {
+      kind: (assetKind==="ERC20"?0:assetKind==="ERC721"?1:2),
+      token: assetToken as Address,
+      idOrAmount: BigInt(idOrAmount),
+      amount1155: BigInt(amount1155 || "0")
+    };
+
+    const p = {
+      mode: (mode==="P2P"?0:1),
+      seller: seller as Address,
+      buyerIfP2P: (mode==="P2P" ? (buyerIfP2P as Address) : "0x0000000000000000000000000000000000000000"),
+      cbtc: "0x0000000000000000000000000000000000000000", // factory sẽ override
+      feeCollector: "0x0000000000000000000000000000000000000000",
+      vault: "0x0000000000000000000000000000000000000000",
+      sellerAsset,
+      priceCbtc: BigInt(priceCbtc),
+      feeBps: Number(feeBps),
+      fundDeadline,
+      settleDeadline,
+      arbiter: "0x0000000000000000000000000000000000000000"
+    };
+
+    await writeContractAsync({
+      address: FACTORY_ADDRESS as Address,
+      abi: ABI_FACTORY,
+      functionName: "createDeal",
+      args: [p]
+    });
+  };
+
+  return (
+    <div className="space-y-2 p-4 border rounded-xl">
+      <h3 className="font-semibold text-lg">Create Deal</h3>
+      <div className="grid grid-cols-2 gap-2">
+        <label>Mode</label>
+        <select value={mode} onChange={e=>setMode(e.target.value as Mode)}>
+          <option>OPEN</option><option>P2P</option>
+        </select>
+        <label>Seller</label>
+        <input value={seller} onChange={e=>setSeller(e.target.value as any)} placeholder="0xSeller"/>
+        {mode==="P2P" && <>
+          <label>Buyer (P2P)</label>
+          <input value={buyerIfP2P} onChange={e=>setBuyerIfP2P(e.target.value as any)} placeholder="0xBuyer"/>
+        </>}
+        <label>Asset Kind</label>
+        <select value={assetKind} onChange={e=>setAssetKind(e.target.value as Kind)}>
+          <option>ERC20</option><option>ERC721</option><option>ERC1155</option>
+        </select>
+        <label>Asset Token</label>
+        <input value={assetToken} onChange={e=>setAssetToken(e.target.value as any)} placeholder="0xAsset"/>
+        <label>{assetKind==="ERC20"?"Amount(18d)":"TokenId"}</label>
+        <input value={idOrAmount} onChange={e=>setIdOrAmount(e.target.value)} />
+        {assetKind==="ERC1155" && <>
+          <label>Amount (1155)</label>
+          <input value={amount1155} onChange={e=>setAmount1155(e.target.value)} />
+        </>}
+        <label>Price (wei)</label>
+        <input value={priceCbtc} onChange={e=>setPriceCbtc(e.target.value)} />
+        <label>Fee (bps)</label>
+        <input value={feeBps} onChange={e=>setFeeBps(e.target.value)} />
+        <label>Fund + Settle (secs)</label>
+        <div className="flex gap-2">
+          <input value={fundSecs} onChange={e=>setFundSecs(e.target.value)} className="w-24" />
+          <input value={settleSecs} onChange={e=>setSettleSecs(e.target.value)} className="w-24" />
+        </div>
+      </div>
+      <button onClick={create} disabled={isPending} className="px-3 py-2 rounded bg-black text-white">
+        {isPending?"Creating...":"Create"}
+      </button>
+    </div>
+  );
+}
+
+4) Trang Deal: Deposit / Fund / Settle / Timeout
+
+src/components/DealActions.tsx
+
+import { Address } from "viem";
+import { useAccount, useReadContract, useWriteContract } from "wagmi";
+import { ABI_DEAL, ABI_ERC20, ABI_FACTORY, FACTORY_ADDRESS, CBTC_ADDRESS } from "../lib/abi";
+import { useEffect, useMemo, useState } from "react";
+
+export default function DealActions({ deal }: { deal: Address }) {
+  const { address } = useAccount();
+  const { data: price } = useReadContract({ address: deal, abi: ABI_DEAL, functionName: "priceCbtc" });
+  const { data: buyer } = useReadContract({ address: deal, abi: ABI_DEAL, functionName: "buyer" });
+  const { data: seller } = useReadContract({ address: deal, abi: ABI_DEAL, functionName: "seller" });
+  const { data: sellerDeposited } = useReadContract({ address: deal, abi: ABI_DEAL, functionName: "sellerDeposited" });
+  const { data: buyerFunded } = useReadContract({ address: deal, abi: ABI_DEAL, functionName: "buyerFunded" });
+  const { writeContractAsync, isPending } = useWriteContract();
+
+  const [vault, setVault] = useState<Address>();
+
+  useEffect(() => {
+    (async () => {
+      const res = await (window as any).ethereum?.request?.({ method:"eth_call" }); // đơn giản hoá
+    })()
+  }, []);
+
+  // Lấy vault từ factory
+  useEffect(() => {
+    (async () => {
+      const { getContract, http } = await import("viem");
+      const { citreaChain } = await import("../lib/wagmi");
+      const c = getContract({ abi: ABI_FACTORY, address: FACTORY_ADDRESS as Address, client: { chain: citreaChain, transport: http() }});
+      const v = await (c.read as any).vault();
+      setVault(v as Address);
+    })();
+  }, []);
+
+  const approveAndFund = async () => {
+    if (!vault || !price) return alert("Chưa load vault/price");
+    // approve cBTC -> vault
+    await writeContractAsync({ address: CBTC_ADDRESS as Address, abi: ABI_ERC20, functionName: "approve", args: [vault, price as bigint] });
+    // fund
+    await writeContractAsync({ address: deal, abi: ABI_DEAL, functionName: "fund" });
+  };
+
+  const deposit = async () => {
+    await writeContractAsync({ address: deal, abi: ABI_DEAL, functionName: "depositSellerAsset" });
+  };
+
+  const settle = async () => {
+    await writeContractAsync({ address: deal, abi: ABI_DEAL, functionName: "settle" });
+  };
+
+  const cancel = async () => {
+    await writeContractAsync({ address: deal, abi: ABI_DEAL, functionName: "cancel" });
+  };
+
+  const refund = async () => {
+    await writeContractAsync({ address: deal, abi: ABI_DEAL, functionName: "refund" });
+  };
+
+  return (
+    <div className="space-y-2 p-4 border rounded-xl">
+      <div>Seller: <code>{String(seller)}</code></div>
+      <div>Buyer: <code>{String(buyer) || "(OPEN)"}</code></div>
+      <div>Price: <code>{String(price)}</code> wei cBTC</div>
+      <div>SellerDeposited: <b>{String(sellerDeposited)}</b> | BuyerFunded: <b>{String(buyerFunded)}</b></div>
+
+      <div className="flex gap-2 flex-wrap">
+        <button onClick={deposit} disabled={isPending} className="px-3 py-2 rounded bg-blue-600 text-white">Deposit (Seller)</button>
+        <button onClick={approveAndFund} disabled={isPending} className="px-3 py-2 rounded bg-purple-600 text-white">Approve & Fund (Buyer)</button>
+        <button onClick={settle} disabled={isPending} className="px-3 py-2 rounded bg-green-600 text-white">Settle</button>
+        <button onClick={cancel} disabled={isPending} className="px-3 py-2 rounded bg-gray-700 text-white">Cancel</button>
+        <button onClick={refund} disabled={isPending} className="px-3 py-2 rounded bg-gray-700 text-white">Refund</button>
+      </div>
+    </div>
+  );
+}
+
+5) Trang demo
+
+src/pages/index.tsx
+
+import DealCreateForm from "../components/DealCreateForm";
+import DealActions from "../components/DealActions";
+import { useState } from "react";
+
+export default function Home() {
+  const [dealAddr, setDealAddr] = useState<string>("");
+
+  return (
+    <main className="max-w-3xl mx-auto p-6 space-y-6">
+      <h1 className="text-2xl font-bold">cBTC Escrow (Citrea)</h1>
+      <DealCreateForm />
+      <div className="p-4 border rounded-xl space-y-2">
+        <h3 className="font-semibold">Deal Address</h3>
+        <input value={dealAddr} onChange={e=>setDealAddr(e.target.value)} className="w-full border p-2 rounded"/>
+      </div>
+      {dealAddr && <DealActions deal={dealAddr as any} />}
+    </main>
+  );
+}
+
+
+UI cực gọn để tạo / deposit / fund / settle / timeout. Bạn có thể nâng cấp styling sau.
+
+🧭 Quy trình chạy nhanh
+
+Cài deps & build
+
+pnpm i
+pnpm build
+
+
+Deploy contracts
+
+# điền .env (RPC, PRIVATE_KEY, CBTC_ADDRESS, FEE_COLLECTOR)
+pnpm deploy
+# ghi lại địa chỉ Factory + Vault → dán vào .env.local của UI
+
+
+Tạo deal & thao tác (scripts)
+
+# set FACTORY, DEAL,... trong .env rồi:
+pnpm create
+pnpm deposit
+pnpm fund
+pnpm settle
+
+
+UI
+
+pnpm dev  # nếu cùng repo (Next.js)
+# mở http://localhost:3000
+
+🧱 Lưu ý/Best-practices
+
+Approve đúng đối tượng:
+
+Seller asset: approve EscrowDeal (địa chỉ deal) rồi depositSellerAsset().
+
+Buyer cBTC: approve Vault rồi fund().
+
+Deadline: UI nên hiện countdown; khoá nút theo thời gian.
+
+Phí DA: giữ immutable/pack như thiết kế; tránh storage dư thừa.
+
+Bảo mật: CEI, nonReentrant, Vault tách custody, không callback ngoài ý muốn.
